@@ -731,7 +731,7 @@ Tables in `terminal/tools/hip`:
 | `gfx1100-hipblaslt-100100.txt`, `-100200.txt`, `-100202.txt` | RX 7900 XTX | 100202 is for system ROCm 7.2.4 |
 | `gfx1100-hipblaslt-100202-qwen4.txt` | RX 7900 XTX, ROCm 7.2.1 | 70 rows with the shapes of Qwen4-35B-A3B. Nothing selects it by itself; point `STRATA_HIPBLASLT_TUNING` at it |
 | `gfx1100-hipblaslt-100401.txt` | RX 7900 XTX, ROCm 10.0.0 | 43 rows; setup uses it only with hipBLASLt 1.4.1 |
-| `gfx1100-hipblaslt-100500.txt` | RX 7900 XTX, ROCm 10.2.0a20261003 nightly | 32 rows |
+| `gfx1100-hipblaslt-100500.txt` | RX 7900 XTX, ROCm 10.2.0a20261003 nightly | 62 rows: the first 32, plus the 30 Qwen4-35B-A3B rows of `-100500-qwen4.txt`. On a 7900 XTX (Windows, ISTA IQ3_S, `--prefill 4096`, 2026-12-16) the Qwen4 rows read prompts 34–40 % faster (8192 tokens: 2520–2583 → 3382–3506 tok/s; 27K and 54K: about 3140 → 4270); decode and greedy output did not change |
 | `gfx1100-hipblaslt-100500-qwen4.txt` | RX 7900 XTX, ROCm 10.2.0a20260930 nightly | 30 rows with the shapes of Qwen4-35B-A3B. Nothing selects it by itself; point `STRATA_HIPBLASLT_TUNING` at it |
 | `gfx1201-hipblaslt-100202.txt` | R9700, for hipBLASLt 1.2.2 | 24 of the gfx1100 table's 26 shapes |
 | `gfx1201-hipblaslt-100500.txt` | R9700, ROCm 10.2.0a20260914 (`gfx120X-all` nightly) | 32 rows. The engine can check only the version number, so recalibrate for a different 1.5.0 build. |
