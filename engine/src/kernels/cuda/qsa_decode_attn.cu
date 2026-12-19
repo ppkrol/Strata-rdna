@@ -2420,7 +2420,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     } else
 #endif
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (kernel < 0 && !lane_cell && strata::core::r9700_q4_attn_wmma()) {
+    if (kernel < 0 && !lane_cell && kv_mode != kKvModeFp8 && strata::core::r9700_q4_attn_wmma()) {
         if (kv_mode == 3)
             launch_pdl(attn_chunk_wmma_r97_kernel<3>, grid, dim3(128), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
                        (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
@@ -2442,7 +2442,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     else
 #endif
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && defined(STRATA_ATTN_PRE75_BUILT)
-    if (kernel < 0 && pre && n_q >= 2 && strata::core::r9700_q4_active()) {
+    if (kernel < 0 && pre && n_q >= 2 && kv_mode != kKvModeFp8 && strata::core::r9700_q4_active()) {
         const dim3 grid_sw((unsigned) n_q, (unsigned) s.n_head_kv, (unsigned) n_chunks);
         if (kv_mode == 3)
             launch_pdl(attn_chunk_kernel_pre75<3, 8, true, true>, grid_sw, dim3(THREADS), 0, st, q, pools, ids, steps,
@@ -2522,7 +2522,7 @@ void qsa_decode_attn_batch_gated_q8(const float* q, const QsaAttnPools& pools, c
     static const bool wmma_flash_on = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_WMMA_FLASH", true);
     static const bool flash_on = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_FLASH", false);
     static const int flash_splits_env = strata::core::r9700_q4_env_int("STRATA_R9700_Q4_ATTN_FLASH_SPLITS", 0);
-    if (wmma_flash_on && strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
+    if (wmma_flash_on && strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() && !qsa_pools_fp8(pools) &&
         n_q >= 8 && cap >= 256 && !lane_cell_attn() && !strata::core::r9700_q4_attn_wmma()) {
         const int kv_mode = attn_kv_mode(pools);
         const int n_splits = (flash_splits_env > 0) ? flash_splits_env : (n_q <= 16 ? 16 : 8);
@@ -2546,7 +2546,7 @@ void qsa_decode_attn_batch_gated_q8(const float* q, const QsaAttnPools& pools, c
                 q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_splits, (int) cap, stride);
         attn_merge_v2_gate_q8_r97_kernel<kMergeU, 0><<<dim3((unsigned) s.n_head, (unsigned) n_q), dim3(HD), 0, st>>>(
             part_acc, part_m, part_l, n_splits, steps, q_full, static_cast<QsaQ81Block*>(x_q8_1), stride);
-    } else if (flash_on && strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
+    } else if (flash_on && strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() && !qsa_pools_fp8(pools) &&
         n_q >= 8 && cap >= 256 && !lane_cell_attn() && !strata::core::r9700_q4_attn_wmma()) {
         const int kv_mode = attn_kv_mode(pools);
         const int n_splits = (flash_splits_env > 0) ? flash_splits_env : (n_q <= 16 ? 4 : 2);
@@ -2570,7 +2570,7 @@ void qsa_decode_attn_batch_gated_q8(const float* q, const QsaAttnPools& pools, c
                 q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_splits, (int) cap, stride);
         attn_merge_v2_gate_q8_r97_kernel<kMergeU, 0><<<dim3((unsigned) s.n_head, (unsigned) n_q), dim3(HD), 0, st>>>(
             part_acc, part_m, part_l, n_splits, steps, q_full, static_cast<QsaQ81Block*>(x_q8_1), stride);
-    } else if (strata::core::r9700_q4_attn_c128() && cap >= 128 && !lane_cell_attn() && !strata::core::r9700_q4_attn_wmma()) {
+    } else if (strata::core::r9700_q4_attn_c128() && cap >= 128 && !lane_cell_attn() && !strata::core::r9700_q4_attn_wmma() && !qsa_pools_fp8(pools)) {
         const int kv_mode = attn_kv_mode(pools);
         const int n_chunks = (int) ((cap + 127) / 128);
         const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
@@ -2719,7 +2719,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         static const bool r97_slots_wmma = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_SLOTS_WMMA", false);
         static const int r97_slots_splits_env = strata::core::r9700_q4_env_int("STRATA_R9700_Q4_ATTN_SLOTS_SPLITS", 0);
         if (use64 && r97_slots_wmma && strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
-            n_q >= 8 && cap >= 256) {
+            kv_mode != kKvModeFp8 && n_q >= 8 && cap >= 256) {
             const int want_sp = (r97_slots_splits_env > 0) ? r97_slots_splits_env
                                 : (n_q >= 32 ? 4 : (n_q >= 16 ? 8 : 16));
             const int n_splits = std::max(1, std::min(want_sp, n_chunks));
@@ -2741,7 +2741,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
             return true;
         }
         static const bool r97_r12 = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_R12", true);
-        if (use64 && r97_r12 && strata::core::r9700_q4_active() && n_q >= 8) {
+        if (use64 && r97_r12 && strata::core::r9700_q4_active() && kv_mode != kKvModeFp8 && n_q >= 8) {
             if (kv_mode == 3)      attn_chunk_slots64_r97_kernel<3><<<grid, dim3(THREADS), 0, st>>>(q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
             else if (kv_mode == 2) attn_chunk_slots64_r97_kernel<2><<<grid, dim3(THREADS), 0, st>>>(q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
             else if (kv_mode == 1) attn_chunk_slots64_r97_kernel<1><<<grid, dim3(THREADS), 0, st>>>(q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
