@@ -125,6 +125,54 @@ class TrunkView(unittest.TestCase):
             del t, r
             gc.collect()
 
+    def test_multi_shard_blocks_merged(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            s1 = Path(td) / "model-00001-of-00002.gguf"
+            s2 = Path(td) / "model-00002-of-00002.gguf"
+            out = Path(td) / "trunk.gguf"
+            w1 = gguf.GGUFWriter(str(s1), arch="qwen4exp")
+            for key, val in META.items():
+                w1.add_key_value(key, val, gguf.GGUFValueType.UINT32)
+            w1.add_key_value("qwen4exp.attention.compress_ratios", [0, 4, 4], gguf.GGUFValueType.ARRAY, gguf.GGUFValueType.UINT32)
+            w1.add_key_value("qwen4exp.attention.recurrent_layers", [1, 0, 1], gguf.GGUFValueType.ARRAY, gguf.GGUFValueType.UINT32)
+            w1.add_key_value("split.count", 2, gguf.GGUFValueType.UINT32)
+            w1.add_key_value("split.no", 0, gguf.GGUFValueType.UINT32)
+            w1.add_key_value("split.tensors.count", 4, gguf.GGUFValueType.UINT32)
+            b0 = np.arange(N * 3, dtype=np.float32).reshape(3, N)
+            w1.add_tensor("blk.0.plain.weight", b0)
+            w1.add_tensor("per_layer_token_embd.weight", np.arange(4 * 2, dtype=np.float32).reshape(2, 4))
+            w1.write_header_to_file(); w1.write_kv_data_to_file(); w1.write_tensors_to_file(); w1.close()
+
+            w2 = gguf.GGUFWriter(str(s2), arch="qwen4exp")
+            w2.add_key_value("split.count", 2, gguf.GGUFValueType.UINT32)
+            w2.add_key_value("split.no", 1, gguf.GGUFValueType.UINT32)
+            w2.add_key_value("split.tensors.count", 4, gguf.GGUFValueType.UINT32)
+            b1 = np.arange(N * (QKV + GATE), dtype=np.float32).reshape(QKV + GATE, N)
+            w2.add_tensor("blk.1.attn_qkv_gate.weight", b1)
+            w2.add_tensor("blk.2.mtp.weight", np.arange(N * 2, dtype=np.float32).reshape(2, N))
+            w2.write_header_to_file(); w2.write_kv_data_to_file(); w2.write_tensors_to_file(); w2.close()
+
+            argv = sys.argv
+            sys.argv = ["qwen4_split_gguf.py", "--gguf", str(s1), "--out", str(out)]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(SPLIT.main(), 0)
+            finally:
+                sys.argv = argv
+
+            r = gguf.GGUFReader(str(out))
+            t = {x.name: x for x in r.tensors}
+            self.assertIn("blk.0.plain.weight", t)
+            self.assertIn("blk.1.attn_qkv.weight", t)
+            self.assertIn("blk.1.attn_gate.weight", t)
+            self.assertNotIn("blk.2.mtp.weight", t)
+            self.assertNotIn("per_layer_token_embd.weight", t)
+            np.testing.assert_array_equal(np.asarray(t["blk.0.plain.weight"].data), b0)
+            np.testing.assert_array_equal(np.asarray(t["blk.1.attn_qkv.weight"].data), b1[:QKV])
+            np.testing.assert_array_equal(np.asarray(t["blk.1.attn_gate.weight"].data), b1[QKV:])
+            del t, r
+            gc.collect()
+
 
 
 def float_bits_differ(a: np.ndarray, b: np.ndarray) -> int:

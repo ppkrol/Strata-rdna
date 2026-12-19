@@ -126,6 +126,21 @@ def iq1s_tensor_to_iq1m(data: np.ndarray, chunk_blocks: int = 1 << 16) -> np.nda
     return out.reshape(*data.shape[:-1], data.shape[-1] // IQ1_S_BYTES * IQ1_M_BYTES)
 
 
+def shard_paths(src: Path, meta: dict) -> list[Path]:
+    """All existing shards belonging to `src` (in order). When `split.count > 1` and `src` is a
+    `-00001-of-0000N.gguf` file, sibling shards present beside it are included so models split
+    across blocks (not only Unsloth's trunk + PLE-only shard 2 layout) keep every trunk block."""
+    n = int(meta.get("split.count", 1) or 1)
+    if n <= 1:
+        return [src]
+    m = re.match(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$", src.name, re.I)
+    if not m or int(m.group(3)) != n:
+        return [src]
+    found = [src.with_name(f"{m.group(1)}-{i:05d}-of-{n:05d}.gguf") for i in range(1, n + 1)]
+    existing = [p for p in found if p.is_file()]
+    return existing if existing and existing[0] == src else [src]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
@@ -148,6 +163,8 @@ def main() -> int:
         print("the file has no in-file MTP block (block_count %d); nothing to cut" % block_count)
     splits = merged_splits(meta)
     drop_prefix = "blk.%d." % trunk
+    paths = shard_paths(src, meta)
+    readers = [r] + [gguf.GGUFReader(str(sp)) for sp in paths[1:]]
 
     w = gguf.GGUFWriter(a.out, arch="qwen4exp")
     w.data_alignment = r.alignment
@@ -168,44 +185,45 @@ def main() -> int:
             val = list(val)[:trunk]
         w.add_key_value(key, val, vtype, subtype)
 
-    for t in r.tensors:
-        if t.name.startswith(drop_prefix) or t.name == "per_layer_token_embd.weight":
-            continue
-        data = t.data
-        if t.name in splits:
-            rows = int(t.shape[1]) if len(t.shape) > 1 else 1
-            if rows <= 0:
-                print("%s: no output rows" % t.name)
-                return 1
-            # row_bytes counts BYTES: a quantized tensor's view is already uint8, an F32/BF16 one is not.
-            row_bytes = data.nbytes // rows
-            flat = data.reshape(-1).view(np.uint8)
-            for name, r0, r1 in splits[t.name]:
-                part = np.ascontiguousarray(flat[r0 * row_bytes:r1 * row_bytes]).reshape(r1 - r0, row_bytes)
-                w.add_tensor(name, part, raw_dtype=t.tensor_type)
+    for reader in readers:
+        for t in reader.tensors:
+            if t.name.startswith(drop_prefix) or t.name == "per_layer_token_embd.weight":
+                continue
+            data = t.data
+            if t.name in splits:
+                rows = int(t.shape[1]) if len(t.shape) > 1 else 1
+                if rows <= 0:
+                    print("%s: no output rows" % t.name)
+                    return 1
+                # row_bytes counts BYTES: a quantized tensor's view is already uint8, an F32/BF16 one is not.
+                row_bytes = data.nbytes // rows
+                flat = data.reshape(-1).view(np.uint8)
+                for name, r0, r1 in splits[t.name]:
+                    part = np.ascontiguousarray(flat[r0 * row_bytes:r1 * row_bytes]).reshape(r1 - r0, row_bytes)
+                    w.add_tensor(name, part, raw_dtype=t.tensor_type)
+                    written += 1
+            elif t.tensor_type == gguf.GGMLQuantizationType.IQ1_S and ROUTED_EXPERTS.match(t.name) and a.iq1s_as_iq1m:
+                w.add_tensor(t.name, iq1s_tensor_to_iq1m(data), raw_dtype=gguf.GGMLQuantizationType.IQ1_M)
                 written += 1
-        elif t.tensor_type == gguf.GGMLQuantizationType.IQ1_S and ROUTED_EXPERTS.match(t.name) and a.iq1s_as_iq1m:
-            w.add_tensor(t.name, iq1s_tensor_to_iq1m(data), raw_dtype=gguf.GGMLQuantizationType.IQ1_M)
-            written += 1
-            transcoded += 1
-            print("%s: IQ1_S -> IQ1_M (the same values; %d -> %d bytes)"
-                  % (t.name, data.nbytes, data.nbytes // IQ1_S_BYTES * IQ1_M_BYTES), flush=True)
-        else:
-            if t.tensor_type == gguf.GGMLQuantizationType.IQ1_S and ROUTED_EXPERTS.match(t.name):
-                kept_iq1s += 1
-            elif t.tensor_type == gguf.GGMLQuantizationType.IQ1_S and a.iq1s_as_iq1m:
-                print("%s: IQ1_S, copied unchanged (not a routed-expert tensor)" % t.name)
-            w.add_tensor(t.name, data, raw_dtype=t.tensor_type)
-            written += 1
-        if written % 64 == 0:
-            print("%d tensors" % written, flush=True)
+                transcoded += 1
+                print("%s: IQ1_S -> IQ1_M (the same values; %d -> %d bytes)"
+                      % (t.name, data.nbytes, data.nbytes // IQ1_S_BYTES * IQ1_M_BYTES), flush=True)
+            else:
+                if t.tensor_type == gguf.GGMLQuantizationType.IQ1_S and ROUTED_EXPERTS.match(t.name):
+                    kept_iq1s += 1
+                elif t.tensor_type == gguf.GGMLQuantizationType.IQ1_S and a.iq1s_as_iq1m:
+                    print("%s: IQ1_S, copied unchanged (not a routed-expert tensor)" % t.name)
+                w.add_tensor(t.name, data, raw_dtype=t.tensor_type)
+                written += 1
+            if written % 64 == 0:
+                print("%d tensors" % written, flush=True)
 
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
-    print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits%s"
-          % (a.out, written, trunk, n_mtp, sum(len(v) for v in splits.values()),
+    print("wrote %s: %d tensors from %d shard(s), trunk %d (+%d MTP left out), %d splits%s"
+          % (a.out, written, len(readers), trunk, n_mtp, sum(len(v) for v in splits.values()),
              ", %d IQ1_S -> IQ1_M" % transcoded if a.iq1s_as_iq1m else ""))
     if kept_iq1s:
         print("note: %d routed-expert tensors are IQ1_S; an engine build without IQ1_S expert kernels refuses them at start. "
