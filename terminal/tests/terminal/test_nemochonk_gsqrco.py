@@ -61,6 +61,13 @@ class MetadataAndReleaseGate(unittest.TestCase):
             self.assertEqual(F.files_of(build, dmtp5=True), [fname, F.VISION_FILE, F.DMTP5_FILE])
             self.assertIn(build, F.BUILD_ABOUT)
 
+    def test_ista_repository_file_names(self):
+        base = "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-"
+        for quant, build in (("IQ2_S", "GSQ-2.75"), ("IQ3_XXS", "GSQ-3.0"), ("IQ3_S", "GSQ-3.25")):
+            self.assertEqual(F.build_of_file(f"F:\\models\\{base}{quant}.gguf"), build)
+        self.assertIsNone(F.build_of_file(base + "IQ2_XXS.gguf"))                 # a size this table has no plan for
+        self.assertIsNone(F.build_of_file("mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"))
+
     def test_default_unreleased_and_single_switch_url_swap(self):
         self.assertFalse(F.GSQRCO_RELEASED)
         self.assertEqual(F.GSQRCO_SOURCE_BASE, "")

@@ -125,6 +125,8 @@ GSQRCO_MODEL_FILES = {
     "GSQ-3.0": "NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf",
     "GSQ-3.25": "NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf",
 }
+#: How ISTA-DASLab's own repository names the same builds: NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf (3.25 bits per weight).
+GSQRCO_QUANT_NAMES = {"iq2_s": "GSQ-2.75", "iq3_xxs": "GSQ-3.0", "iq3_s": "GSQ-3.25"}
 #: Single URL/SHA drop-in table for GSQ-RCO GGUF builds: filename -> (verified_bytes, sha256_or_empty_until_published)
 GSQRCO_FILES = {
     "NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf": (34_051_706_368, ""),
@@ -703,6 +705,8 @@ def build_of_file(path) -> str | None:
     for b, f in ALL_MODEL_FILES.items():
         if name == f.lower():
             return b
+    if is_gsqrco_path(name):
+        return GSQRCO_QUANT_NAMES.get(name.removesuffix(".gguf").rpartition("gsq-rco-")[2])
     return None
 
 
