@@ -531,6 +531,7 @@ struct Engine {
         return HOME_PACK;
     }
     double vram_cap_gib = 0;        // 0 = whole GPU
+    std::string expert_profile;     // --expert-profile: float32 [MoE layers x experts], how often each expert is used; a .gguf file has no such prior
     double ram_gib = -1;            // pinned host budget for cold experts, <0 = auto
     float* d_xh = nullptr;          // [8, 12288] activation scratch for the int8 GEMV
     bf16* d_wscratch = nullptr;     // dequant scratch for M > 8
@@ -1644,6 +1645,17 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                      pack.gguf_kind == ncx::Pack::GGUF_MTP ? "MTP draft layer" : "vision projector", pack.gguf_kind == ncx::Pack::GGUF_MTP ? "--dmtp5" : "--vision");
         return false;
     }
+    if (!expert_profile.empty()) {
+        std::vector<float> prior(pack.experts.size() + 1);
+        FILE* f = std::fopen(expert_profile.c_str(), "rb");
+        const size_t n = f ? std::fread(prior.data(), 4, prior.size(), f) : 0;
+        if (f) std::fclose(f);
+        bool ok = n == pack.experts.size();
+        for (size_t i = 0; ok && i < n; ++i) ok = std::isfinite(prior[i]) && prior[i] >= 0.f;
+        if (!ok) { std::fprintf(stderr, "--expert-profile %s: expected %zu float32 values, one per expert\n", expert_profile.c_str(), pack.experts.size()); return false; }
+        for (size_t i = 0; i < n; ++i) pack.experts[i].p_hit = prior[i];
+        std::fprintf(stderr, "[ncx] routing prior: %s\n", expert_profile.c_str());
+    }
     if (!pack.have_e8p && !pack.is_gguf) {
         std::fprintf(stderr, "pack has no sq.e8p_tables\n");
         return false;
@@ -1762,8 +1774,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         ncx_mem_info(&fb, &tb);
         used0 = tb - fb;  // CUDA context + cuBLAS handle
     }
-    ncx::set_gguf_iq_experts(pack.is_gguf);
-    if (pack.is_gguf && !std::getenv("NCX_W2P")) {
+    ncx::set_gguf_iq_experts(pack.iq_experts());
+    if (pack.iq_experts() && !std::getenv("NCX_W2P")) {
         // Measured across BW_BIG (5090), BW_SMALL (5060 Ti), ADA (4090), AMPERE (3090/3060), TURING (2080 Ti), VOLTA (V100):
         // W2P=2 wins for raw IQ experts (more CTAs/SM for LUT latency hiding); FULL 100% R4 overrides to W2P=4 in setup_experts().
         ncx::set_expert_shapes(acfg.w1_rows_per_warp, 2, acfg.expert_int8 ? 1 : 0);
@@ -2017,12 +2029,12 @@ void Engine::alloc_row_scratch(size_t T) {
 #if !defined(STRATA_USE_HIP)
     static const bool iq_q8_env = !std::getenv("NCX_IQ_FP32") || std::atoi(std::getenv("NCX_IQ_FP32")) == 0;
     const bool skip_xs_ha = pp_aliasing && !f16tc && (
-        (pack.is_gguf && iq_q8_env) ||
-        (!pack.is_gguf && !no_grp_env && !acfg.grouped_dp4a && acfg.grouped_prefill && (i8_active || bw_active)));
+        (pack.iq_experts() && iq_q8_env) ||
+        (!pack.iq_experts() && !no_grp_env && !acfg.grouped_dp4a && acfg.grouped_prefill && (i8_active || bw_active)));
 #else
     const bool skip_xs_ha = false;
 #endif
-    const bool aq_two_plane = pack.is_gguf || (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
+    const bool aq_two_plane = pack.iq_experts() || (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
     const size_t aq_stride = aq_two_plane ? 8192u : 4096u;
     const bool alias_mix_exp = dmode != 0 && !f16tc && (pp_aliasing || !acfg.shortcut_overlap);
     size_t mix_ffn_base = 0, mix_ffn_end = 0;
@@ -3663,7 +3675,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         }
         // B2 = routed experts: resident first, then each off-card staging group ONCE across all S chunks!
 #if defined(STRATA_USE_HIP)
-        if (pack.is_gguf) {
+        if (pack.iq_experts()) {
             const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
             ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
         }
@@ -3765,7 +3777,7 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
         } else {
             // cudaMemcpy accepts ordinary pageable and mapped PACK sources and performs its own driver staging.
             const uint8_t* src = home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
-                                                       : pack.map + x.off;
+                                                       : pack.at(x.off);
             CK(cudaMemcpy(tier.d_pool + tier.slot_off[(size_t)slot], src, x.bytes, cudaMemcpyHostToDevice));
         }
         tier.fetch_bytes += x.bytes;
@@ -3983,7 +3995,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(d_pairs, pairs, (size_t)npairs * 4, cudaMemcpyHostToDevice, st));
 #if defined(STRATA_USE_HIP)
-    if (pack.is_gguf) {
+    if (pack.iq_experts()) {
         const auto& dm = h_tab_meta[(size_t)base_g];
         ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
     }
@@ -4041,7 +4053,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
         if (pp.early) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
 #if defined(STRATA_USE_HIP)
-            if (pack.is_gguf) {
+            if (pack.iq_experts()) {
                 const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
                 ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
             }
@@ -4081,6 +4093,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         for (int e : pp.touched) tier.heat[(size_t)(base_g + e)] += 1.0f;
     }
     std::vector<int> resident, missing, cpu_list;
+    // MXFP4 blocks of a .gguf are converted when they are read: an expert that is only in the file goes to the card, not to the CPU
+    auto cpu_can_read = [&](int g) { return !(pack.mx_blocks && source_home(g) == HOME_PACK); };
     if (use_cpu && async_promo) {
         std::vector<int> non_pinned, pinned_miss;
         for (int e = 0; e < NEXP; ++e) {
@@ -4088,6 +4102,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             const int g = base_g + e;
             if (tier.res[(size_t)g] >= 0) { resident.push_back(e); continue; }
             if (source_home(g) == HOME_PINNED) pinned_miss.push_back(e);
+            else if (!cpu_can_read(g)) missing.push_back(e);
             else non_pinned.push_back(e);
         }
         // Coldest misses compute in place on CPU (zero PCIe stall); overflow hottest misses (if any) go to GPU copy+compute.
@@ -4108,7 +4123,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             if (by_e[(size_t)e].empty()) continue;
             if (tier.res[(size_t)(base_g + e)] >= 0) { resident.push_back(e); continue; }
             // a miss: computed in place on the CPU from the RAM slab; an expert that keeps missing is promoted into VRAM
-            if (use_cpu && ++tier.miss_heat[(size_t)(base_g + e)] < cpu_admit) cpu_list.push_back(e);
+            if (use_cpu && cpu_can_read(base_g + e) && ++tier.miss_heat[(size_t)(base_g + e)] < cpu_admit) cpu_list.push_back(e);
             else { missing.push_back(e); if (use_cpu) tier.miss_heat[(size_t)(base_g + e)] = 0; }
         }
     }
@@ -4182,7 +4197,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             const TierHome home = source_home(g);
             const uint8_t* slab = home == HOME_PINNED ? tier.h_pin + tier.pin_off[(size_t)g]
                                   : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
-                                                          : pack.map + x.off;
+                                                          : pack.at(x.off);
             if (home == HOME_PACK) {
                 ++tier.ssd_reads;
                 ncx_prefetch_mmap(slab, x.bytes);
@@ -4190,7 +4205,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             for (int p : by_e[(size_t)e]) {
                 ncx::NcxCpuExpertJob j;
                 j.slab = slab;
-                j.w2_ptr = (home == HOME_PACK && pack.is_gguf) ? (pack.map + x.w2_file_off) : nullptr;
+                j.w2_ptr = (home == HOME_PACK && pack.is_gguf) ? pack.at(x.w2_file_off) : nullptr;
                 j.w2off = h_tab_meta[(size_t)g].w2off;
                 j.c1 = h_tab_meta[(size_t)g].c1;
                 j.c2 = h_tab_meta[(size_t)g].c2;
@@ -4848,7 +4863,7 @@ void Engine::forward(const int* ids, int T) {
                 static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes only (wrong tokens): 1 = no routed experts, 2 = no LM head
                 if (!(dbg_skip & 1)) {
 #if defined(STRATA_USE_HIP)
-                if (pack.is_gguf) {
+                if (pack.iq_experts()) {
                     const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
                     ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
                 }
@@ -5246,7 +5261,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
-    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
+    std::string expert_profile_arg, model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
     bool info_kv = false;
     bool vision_gpu = false;
     bool kv_arg_set = false;
@@ -5282,6 +5297,7 @@ int main(int argc, char** argv) {
         else if (a == "--out") out = nx();
         else if (a == "--teacher-dir") teacher_dir = nx();
         else if (a == "--dmtp5") dmtp_path = nx();
+        else if (a == "--expert-profile") expert_profile_arg = nx();
         else if (a == "--cpu-experts") cpu_experts_arg = std::atoi(nx().c_str());
         else if (a == "--prefix-cache") prefix_cache_arg = std::atoi(nx().c_str());
         else if (a == "--max-ckpts") max_ckpts_arg = std::atoi(nx().c_str());
@@ -5372,6 +5388,7 @@ int main(int argc, char** argv) {
         e.kv_source = "from --kv";
     }
     e.taps_dir = taps;
+    e.expert_profile = expert_profile_arg;
     e.cpu_threads = cpu_experts_arg;
     e.prof = std::getenv("NCX_PROF") != nullptr;
     g_prof_engine = &e;

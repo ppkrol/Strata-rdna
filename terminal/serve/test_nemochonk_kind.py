@@ -82,6 +82,19 @@ class KindTest(unittest.TestCase):
         # nemochonk_tier is never a flag
         self.assertEqual(K.engine_args({"args": list(base), "nemochonk_tier": "hybrid"}), base)
 
+    def test_a_gguf_with_its_own_layout_runs_on_the_pack_engine(self):
+        from unittest import mock
+        model = "F:\\m\\NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf"
+        cfg = {"arch": "nemochonk", "backend": "hip", "args": ["--model", model, "--ctx", "8192"], "nemochonk_dmtp5": "mtp.gguf"}
+        with mock.patch.object(K, "_card_gib", return_value=None), mock.patch.object(K, "_lead_card", return_value=None), \
+                mock.patch.object(K, "_ram_now", return_value=(64.0, 40.0)):
+            self.assertEqual(K.engine_args(cfg, announce=False), cfg["args"])                       # the same file on the older engine: its own flags, untouched
+            got = K.engine_args({**cfg, "nemochonk_layout": {"experts_gib": 44.62, "embd_ram_gib": 0.8}}, announce=False)
+            small = K.engine_args({**cfg, "nemochonk_layout": {"experts_gib": 10.0}}, announce=False)
+        self.assertEqual(got[got.index("--dmtp5") + 1], "mtp.gguf")
+        self.assertTrue(30.0 < float(got[got.index("--ram-gib") + 1]) < 39.2)                       # the free RAM less the reserve and the embeddings, not the experts' 44.62
+        self.assertEqual(small[small.index("--ram-gib") + 1], "10")
+
     def test_server_routes_the_family(self):
         from serve import server
         got = server.engine_args({"arch": "nemochonk", "args": ["--model", "M.strata", "--ctx", "8192"], "drafting": "auto"}, None)
