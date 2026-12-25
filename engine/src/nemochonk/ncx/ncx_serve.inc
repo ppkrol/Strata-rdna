@@ -708,7 +708,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             e.img_active = has_new_img_tokens;
         }
         const double t0 = now_s();
-        bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
+        // NCX_IMG_SPEC=0: a prompt with new pictures runs without the draft layer, and so does the rest of its conversation. NCX_IMG_PP=0: its prefill keeps the small chunks.
+        static const bool img_spec = !std::getenv("NCX_IMG_SPEC") || std::atoi(std::getenv("NCX_IMG_SPEC")) != 0;
+        static const bool img_pp = !std::getenv("NCX_IMG_PP") || std::atoi(std::getenv("NCX_IMG_PP")) != 0;
+        bool mtp_live = e.mtp.loaded && g_serve_spec && (img_spec || !has_new_img_tokens);  // the MTP cells are kept in step through this request
         bool have_prev = false;
         if (use_parked) {
             best_parked->used = ++park_clock;
@@ -776,7 +779,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (pt < n && pt > reused && pt >= 16) pre_tail = pt;
         }
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        const int ppc = (has_new_img_tokens && !img_pp) ? tmax : e.pp_begin(pp_main_end - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
         while (o < n) {
             int T = std::min(ppc, n - o);
             if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;
@@ -784,7 +787,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (to4k < T) T = to4k;
             if (ppc > tmax && T <= 8 && o + T < n && o + T != pre_tail) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
             e.forward(ids.data() + o, T);
-            if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
+            if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev, reused);
             o += T;
             if (o == n) e.logits(T - 1, 1);
             if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }

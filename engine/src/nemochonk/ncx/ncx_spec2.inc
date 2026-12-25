@@ -450,8 +450,12 @@ static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N, bo
 
 // Tail-only batched prefill catch-up for chunk [o, o + T) of a prompt of length Pn.
 // Skips prompt cells below max(0, (Pn - 1) - W_mtp) completely, and batches (h_prev + d_final_h[0..T-2]) into mtp_kv_only(..., T).
-static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn, bool& have_prev) {
+// img_from = prompt index of the first token that was not reused: e.img_emb holds the pictures from there on. The trunk's forward of this chunk has already moved
+// e.img_next past the chunk's pictures, so the MTP cells read the same rows through the cursor set here, and the trunk's cursor is put back at the end.
+static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn, bool& have_prev, int img_from) {
     Engine::Mtp& m = e.mtp;
+    const size_t img_keep = e.img_next;
+    auto img_seek = [&](int p) { if (e.img_active) e.img_next = (size_t)std::count(prompt + img_from, prompt + std::max(p, img_from), 10); };
     const int first_cell = std::max(0, (Pn - 1) - m.W_mtp);
     const int c_beg = have_prev ? (o - 1) : o;
     const int c_end = o + T - 1;
@@ -468,15 +472,18 @@ static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn
             const int c0 = std::min(N, m.scratch_rows);
             CK(cudaMemcpyAsync(m.u1, m.h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
             if (c0 > 1) CK(cudaMemcpyAsync(m.u1 + H, e.d_final_h, (size_t)(c0 - 1) * H * 2, cudaMemcpyDeviceToDevice, e.st));
+            img_seek(o);
             mtp_kv_only(e, prompt + o, m.u1, c0);
             if (N > c0) mtp_kv_only(e, prompt + o + c0, e.d_final_h + (size_t)(c0 - 1) * H, N - c0);
         } else {
+            img_seek(run_beg + 1);
             mtp_kv_only(e, prompt + run_beg + 1, e.d_final_h + (size_t)(run_beg - o) * H, run_end - run_beg);
         }
     } else if (c_end > m.mpos) {
         m.mpos = c_end;
         m.mpos_lo = std::max(m.mpos_lo, c_end);
     }
+    e.img_next = img_keep;
     if (o + T - 1 >= first_cell - 1 || o + T == Pn) {
         CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
         have_prev = true;
