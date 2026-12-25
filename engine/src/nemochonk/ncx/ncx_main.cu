@@ -577,6 +577,22 @@ struct Engine {
         tab_dirty[(size_t)slot] = 0;
     }
     int* d_pairs = nullptr;         // pair list scratch
+    // NCX_ROUTE_PRIOR=lambda (opt-in, changes the output): in decode steps of a pool-mode card the router picks its 10 experts as if the experts that are in VRAM had a logit
+    // `lambda` higher, so fewer experts are missed; the weights stay the router's. The main engine's STRATA_ROUTE_PRIOR for NemoChonk's sigmoid router.
+    float route_prior = std::getenv("NCX_ROUTE_PRIOR") ? (float)std::atof(std::getenv("NCX_ROUTE_PRIOR")) : 0.0f;
+    uint8_t *h_resident = nullptr, *d_resident = nullptr;  // [MoE layers x NEXP] 1 = in VRAM (host copy pinned, as last uploaded)
+    const uint8_t* route_resident(int slot, int T) {
+        if (!d_resident || T > 8) return nullptr;
+        uint8_t* h = h_resident + (size_t)slot * NEXP;
+        uint8_t now[NEXP];
+        for (int e = 0; e < NEXP; ++e) now[e] = tier.res[(size_t)slot * NEXP + e] >= 0;
+        // the host has read this layer's router ids since the last upload, so that copy is done and the pinned row may be rewritten
+        if (std::memcmp(h, now, NEXP) != 0) {
+            std::memcpy(h, now, NEXP);
+            CK(cudaMemcpyAsync(d_resident + (size_t)slot * NEXP, h, NEXP, cudaMemcpyHostToDevice, st));
+        }
+        return d_resident + (size_t)slot * NEXP;
+    }
     // ---- sp-pp-pool: prefill with a borrowed big chunk ----
     // A pool-mode card keeps its row scratch (activations, expert intermediates) sized for the decode-time chunk (Tmax). A prompt prefill runs in chunks of pp_max rows instead: the row scratch
     // for that chunk is carved from the tail of the hot expert slots (the coldest ones, evicted for the duration of the prefill), so every expert streamed over PCIe serves pp_max rows,
@@ -3106,6 +3122,13 @@ void Engine::setup_experts() {
     promo_pending.assign(n_moe_layers, 0);
     for (size_t sl = 0; sl < n_moe_layers; ++sl) CK(cudaEventCreateWithFlags(&ev_promo[sl], cudaEventDisableTiming));
     slot_promo_gen.assign((size_t)tier.nslots, 0);
+    if (route_prior > 0.0f && !peer) {
+        CK(cudaMallocHost(&h_resident, total_experts));
+        d_resident = dalloc<uint8_t>(total_experts);
+        std::memset(h_resident, 0, total_experts);
+        CK(cudaMemset(d_resident, 0, total_experts));
+        std::fprintf(stderr, "[ncx] NCX_ROUTE_PRIOR=%g: decode steps prefer the experts that are in VRAM (answers change)\n", route_prior);
+    }
     if (early_on && !peer) {
         d_tab_all = dalloc<ncx::ExpDesc>(total_experts);
         h_tab_all.assign(total_experts, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
@@ -4813,7 +4836,7 @@ void Engine::forward(const int* ids, int T) {
                         std::swap(st, st2);
                     }
                 }
-                nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
+                nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st, route_resident(l.moe_slot, T), route_prior);
             } else {
             if (use_wstep) {
                 if (l.mixer != 0) {
@@ -4848,7 +4871,7 @@ void Engine::forward(const int* ids, int T) {
             }
             if (!(dbgp & 16)) {
             bf16_linear(d_shortcut, l.gate, d_router, T, NEXP, H);
-            nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
+            nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st, route_resident(l.moe_slot, T), route_prior);
             }
             }
             pmark("moe_router");

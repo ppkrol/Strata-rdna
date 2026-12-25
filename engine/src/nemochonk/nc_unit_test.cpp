@@ -535,10 +535,18 @@ static bool test_parallel_moe_router() {
     cudaMemcpy(dl, logits.data(), T * E * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(db, bias.data(), E * 4, cudaMemcpyHostToDevice);
 
+    // modes 2 and 3: the route prior (a fifth of the experts resident, their logit counted 1.0 higher for the choice only)
+    std::vector<uint8_t> res(E);
+    for (auto& v : res) v = (rng() % 5) == 0;
+    uint8_t* dr;
+    cudaMalloc(&dr, E);
+    cudaMemcpy(dr, res.data(), E, cudaMemcpyHostToDevice);
+
     bool ok = true;
-    for (int mode = 0; mode < 2; ++mode) {
-        bool score_space = (mode == 0);
-        nc_moe_router_topk(dl, db, di, dw, T, E, K, 3.16f, score_space, 0);
+    for (int mode = 0; mode < 4; ++mode) {
+        bool score_space = (mode % 2 == 0);
+        const float prior = mode >= 2 ? 1.0f : 0.0f;
+        nc_moe_router_topk(dl, db, di, dw, T, E, K, 3.16f, score_space, 0, dr, prior);
         cudaDeviceSynchronize();
         std::vector<int32_t> gids(T * K);
         std::vector<float> gwts(T * K);
@@ -553,7 +561,8 @@ static bool test_parallel_moe_router() {
             for (int e = 0; e < E; ++e) {
                 float lg = logits[t * E + e];
                 sc[e] = 1.0f / (1.0f + std::exp(-lg));
-                keys[e] = {score_space ? (sc[e] + bias[e]) : (lg + bias[e]), -e};
+                const float lp = lg + (res[e] ? prior : 0.0f);
+                keys[e] = {score_space ? (1.0f / (1.0f + std::exp(-lp)) + bias[e]) : (lp + bias[e]), -e};
             }
             std::sort(keys.begin(), keys.end(), std::greater<>());
             float sw = 0;
@@ -565,11 +574,11 @@ static bool test_parallel_moe_router() {
                 max_wd = std::max(max_wd, (double)std::abs(gwts[t * K + k] - rw));
             }
         }
-        std::printf("[PASS/CHECK] Parallel MoE router (%s bias): id_mismatch=%d max_w_diff=%.2e\n",
-                    score_space ? "score" : "logit", mismatches, max_wd);
+        std::printf("[PASS/CHECK] Parallel MoE router (%s bias, route prior %.1f): id_mismatch=%d max_w_diff=%.2e\n",
+                    score_space ? "score" : "logit", prior, mismatches, max_wd);
         if (mismatches > 0 || max_wd > 1e-5) ok = false;
     }
-    cudaFree(dl); cudaFree(db); cudaFree(di); cudaFree(dw);
+    cudaFree(dl); cudaFree(db); cudaFree(di); cudaFree(dw); cudaFree(dr);
     return ok;
 }
 

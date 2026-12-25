@@ -272,7 +272,9 @@ void nc_mqa_attention(const __nv_bfloat16* q,
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int32_t* topk_ids, float* topk_weights,
                         int T, int E, int K, float routed_scale,
-                        bool bias_in_score_space, cudaStream_t stream);
+                        bool bias_in_score_space, cudaStream_t stream,
+                        const uint8_t* resident = nullptr, float prior = 0.0f);  // prior > 0 (changes the output): the experts with resident[e] != 0 are picked as if
+                                                                                 // their logit were `prior` higher; the weights stay the router's own
 
 void nc_mxfp4_experts_gpu_batched(
     const __nv_bfloat16* latent_in,

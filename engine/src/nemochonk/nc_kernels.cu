@@ -3631,12 +3631,14 @@ __device__ __forceinline__ bool better_pair(float v_a, int i_a, float v_b, int i
     return (v_a > v_b) || (v_a == v_b && i_a < i_b);
 }
 
+template <bool PRIOR>
 __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
                                       const float* __restrict__ biases,
                                       int32_t* __restrict__ topk_ids,
                                       float* __restrict__ topk_weights,
                                       int E, int K, float routed_scale,
-                                      bool bias_in_score_space) {
+                                      bool bias_in_score_space,
+                                      const uint8_t* __restrict__ resident, float prior) {
     // 1 block of 256 threads per token; each thread holds 2 experts in registers (E <= 512)
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -3661,12 +3663,14 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
     if (e0 < E) {
         float lg = l_row[e0];
         sc0 = nc_safe_sigmoid(lg);
-        ky0 = nc_sanitize_router_key(bias_in_score_space ? (sc0 + b0) : (lg + b0));
+        const float lp = (PRIOR && resident[e0]) ? lg + prior : lg;
+        ky0 = nc_sanitize_router_key(bias_in_score_space ? ((PRIOR ? nc_safe_sigmoid(lp) : sc0) + b0) : (lp + b0));
     }
     if (e1 < E) {
         float lg = l_row[e1];
         sc1 = nc_safe_sigmoid(lg);
-        ky1 = nc_sanitize_router_key(bias_in_score_space ? (sc1 + b1) : (lg + b1));
+        const float lp = (PRIOR && resident[e1]) ? lg + prior : lg;
+        ky1 = nc_sanitize_router_key(bias_in_score_space ? ((PRIOR ? nc_safe_sigmoid(lp) : sc1) + b1) : (lp + b1));
     }
 
     // sp-micro: one barrier per round. Every thread reduces the 8 warp winners itself (better_pair is a total order on valid pairs, so the
@@ -3788,16 +3792,22 @@ __global__ void __launch_bounds__(32) k_moe_router_topk_warp(const float* __rest
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int32_t* topk_ids, float* topk_weights,
                         int T, int E, int K, float routed_scale,
-                        bool bias_in_score_space, cudaStream_t stream) {
+                        bool bias_in_score_space, cudaStream_t stream,
+                        const uint8_t* resident, float prior) {
+    if (resident && prior > 0.0f) {
+        ncpdl::launch(k_moe_router_topk_par<true>, dim3(T), dim3(256), 0, stream,
+            router_logits, router_biases, topk_ids, topk_weights, E, K, routed_scale, bias_in_score_space, resident, prior);
+        return;
+    }
     static const bool warp_ok = std::getenv("NCX_TOPK_WARP") != nullptr;  // measured slower than the block kernel on the PRO 6000 (147 vs 151.6 tok/s): opt-in
     if (warp_ok && E <= 512 && K <= 16) {
         ncpdl::launch(k_moe_router_topk_warp, dim3(T), dim3(32), 0, stream,
             router_logits, router_biases, topk_ids, topk_weights, E, K, routed_scale, bias_in_score_space);
         return;
     }
-    ncpdl::launch(k_moe_router_topk_par, dim3(T), dim3(256), 0, stream,
+    ncpdl::launch(k_moe_router_topk_par<false>, dim3(T), dim3(256), 0, stream,
         router_logits, router_biases, topk_ids, topk_weights,
-        E, K, routed_scale, bias_in_score_space);
+        E, K, routed_scale, bias_in_score_space, (const uint8_t*)nullptr, 0.0f);
 }
 
 // ============================================================================
