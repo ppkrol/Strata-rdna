@@ -321,6 +321,23 @@ struct GpuVision {
         if (!dalloc((void**)&d_fr, sizeof(fr), err)) return false;
         VCK(cudaMemcpy(d_fr, fr, sizeof(fr), cudaMemcpyHostToDevice));
         VCK(cudaGetLastError());
+#if defined(STRATA_USE_HIP)
+        // The buffer of the largest picture is taken now, while the card is still empty. Taken later, beside a full expert pool, Windows can place it in
+        // system memory although VRAM is free (7900 XTX: 90 s instead of about 10 for a 1540 x 1540 picture). It counts in vram_bytes(), so the pool leaves
+        // room for it. NCX_VISION_PREALLOC=0: the buffer grows with the pictures, as before.
+        if (const char* v = std::getenv("NCX_VISION_PREALLOC"); !v || std::atoi(v) != 0) {
+            size_t most = 0;
+            double ms[4];
+            std::vector<uint16_t> none;
+            for (int side = 28 * 20; side <= 28 * 55; side += 28) {  // the chunks of the attention make the size not quite monotonic
+                size_t need = 0;
+                if (!(fp32 ? encode_t<float>(nullptr, side, side, none, ms, err, &need) : encode_t<bf16>(nullptr, side, side, none, ms, err, &need))) return false;
+                most = std::max(most, need);
+            }
+            VCK(cudaMalloc(&act, most));
+            act_bytes = most;
+        }
+#endif
         return true;
     }
 
@@ -354,7 +371,7 @@ struct GpuVision {
     }
 
     template <typename T>
-    bool encode_t(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err) {
+    bool encode_t(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err, size_t* need = nullptr) {  // need: only work out the buffer size
         VCK(cudaSetDevice(dev));
         const int hp = h / 14, wp = w / 14, n = hp * wp, D = 2048, FF = 6144;
         const int gh = hp / 2, gw = wp / 2, nt = gh * gw;
@@ -389,6 +406,10 @@ struct GpuVision {
         const size_t o_unf = take((size_t)nt * 4 * D * E), o_mg = take((size_t)nt * D * E), o_ai = take((size_t)nt * 3072 * E),
                      o_yo = take((size_t)nt * 3072 * E), o_ob = take((size_t)nt * 3072 * 2);
         off = std::max(off, std::max(attn_end, ffn_end));
+        if (need) {
+            *need = off;
+            return true;
+        }
         if (off > act_bytes) {
             if (act) cudaFree(act);
             act = nullptr;
