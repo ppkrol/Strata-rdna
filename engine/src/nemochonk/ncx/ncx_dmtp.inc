@@ -174,7 +174,8 @@ bool Engine::load_dmtp(const std::string& path) {
             CK(cudaMemcpy(m.d_res_mask, h_mask.data(), (size_t)NEXP, cudaMemcpyHostToDevice));
         } else {
             const uint64_t n4 = m.pack.sec_len[4];
-            m.d_sec4 = dalloc<uint8_t>((size_t)n4, &bytes_experts);
+            if (d_mtp_early && mtp_early_bytes == (size_t)n4) std::swap(m.d_sec4, d_mtp_early);
+            else m.d_sec4 = dalloc<uint8_t>((size_t)n4, &bytes_experts);
             mtp_exp_bytes = (size_t)n4;
             const size_t CH = 128ull << 20;
             std::vector<uint8_t> hb;

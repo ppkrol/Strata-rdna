@@ -672,6 +672,10 @@ struct Engine {
     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
     size_t planned_bytes = 0, used_scratch = 0;
     double plan_total_gib = 0;
+    // HIP: the draft layer's experts (one block, 1.6 GiB from a .gguf) are given their VRAM before the expert pool takes the rest; load_dmtp fills it. Taken after the
+    // pool, Windows put the block in system memory while the card had 3 GiB free, and every draft step then read its experts over PCIe.
+    size_t mtp_early_bytes = 0;
+    uint8_t* d_mtp_early = nullptr;
     double mtp_gib_plan = 0;     // DMTP-5 block weights + its caches (sp-draft): counted in the plan so the pool leaves room for --dmtp5
     double vision_gib_plan = 0;  // Vision pack VRAM counted in the plan when the encoder runs on the GPU (>= 22 GiB budget)
     bool vision_loaded_gpu = false;  // true once vision weights + cuBLAS handle are already resident on GPU before e.load()
@@ -2182,6 +2186,7 @@ void Engine::setup_experts() {
     const double t0 = now_s();
     const size_t total_experts = pack.experts.size();
     const uint64_t n4 = pack.sec_len[4];
+    if (mtp_early_bytes) d_mtp_early = dalloc<uint8_t>(mtp_early_bytes, &bytes_experts);
     size_t fb = 0, tb = 0;
     ncx_mem_info(&fb, &tb);
     const size_t used_now = tb - fb;
@@ -2223,7 +2228,8 @@ void Engine::setup_experts() {
     }
 #endif
     const double vision_res = vision_loaded_gpu ? 0.0 : vision_gib_plan;
-    const size_t post_alloc_reserve = (size_t)((vision_res + mtp_gib_plan) * 1073741824.0) + history_reserve;
+    const double mtp_res = std::max(0.0, mtp_gib_plan - (d_mtp_early ? mtp_early_bytes / 1073741824.0 : 0.0));
+    const size_t post_alloc_reserve = (size_t)((vision_res + mtp_res) * 1073741824.0) + history_reserve;
     size_t reserve = (size_t)(base_reserve_gib * 1073741824.0) + post_alloc_reserve;
     size_t ekv_hold = 0;
 #if defined(STRATA_USE_HIP)
@@ -5477,6 +5483,13 @@ int main(int argc, char** argv) {
         // Adaptive MTP: all-512 (~1.07 GiB) on >=22 GiB cards; Hot-64 (~0.36 GiB) on <=16 GiB cards.
         // GDP verify-window history (~9 MiB ver_fused) is reserved separately via want_hist / history_reserve.
         e.mtp_gib_plan = mtp_plan_gib(m_bud, dmtp_path);
+#if defined(STRATA_USE_HIP)
+        if (file_is_gguf(dmtp_path) && default_mtp_hot_experts(m_bud, true) >= NEXP) {
+            ncx::Pack mp;
+            std::string merr;
+            if (mp.open(dmtp_path, merr) && mp.gguf_kind == ncx::Pack::GGUF_MTP) e.mtp_early_bytes = (size_t)mp.sec_len[4];
+        }
+#endif
     }
     if (cmd == "longctx") {
         // Reserve decode headroom when a requested checkpoint size equals --ctx (e.g. --ids 524288,1048576 --ctx 1048576 --gen 32).
